@@ -53,6 +53,32 @@ if _ts_dolfinx_exist:
             "sj",
         )
 
+        def __del__(self):
+            """
+            Delete TSProblem instance
+            """
+            # clean solf (reference can stay active) 
+            self.solf = None
+            # delete remaining object
+            self.clear()
+
+        def clear(self):
+            """
+            Clean TSProblem instance
+            """
+            # explicit removal of pm,cm before petsc destroy
+            for s in ("cm", "pm"):
+                o = getattr(self, s, None)
+                if o is not None:
+                    del o
+                    setattr(self, s, None)
+            # petsc destroy
+            for s in ("A", "B"):
+                o = getattr(self, s, None)
+                if o is not None:
+                    o.destroy()
+                    setattr(self, s, None)
+
         def generate(
             self,
             sj_: core.scaleJump,
@@ -221,6 +247,15 @@ if _ts_dolfinx_exist:
                 AD.destroy()
                 BD.destroy()
                 X.destroy()
+
+        def update(
+            self,
+        ):
+            """
+            Update TS problem by :
+                    * updating patch manager to take into acount changes ( some patch might change )
+            """
+            return False
 
         def initApproxWithCoarseSolve(
             self,
