@@ -15,21 +15,307 @@ except ImportError:
 
 if _ts_dolfinx_exist:
     print("Use Twoscale dolfinx implementation")
+    import ufl
     from twoscale import core
+    from twoscale import util
     from dolfinx import mesh
+    from dolfinx import la
+    from dolfinx import cpp as dolfinx_cpp
     from dolfinx.fem import Function
+    from dolfinx.fem import petsc
+    from dolfinx.fem import forms
     from dolfinx.fem import functionspace
     from dolfinx.fem import FunctionSpace
     from dolfinx.fem import create_interpolation_data
     from dolfinx.fem.bcs import DirichletBC
+    import dolfinx_mpc
     from dolfinx_mpc.multipointconstraint import MultiPointConstraint
     from petsc4py import PETSc
     from petsc4py import typing as petsc_typing
     import typing
 
-    from twoscale import util
     import pyvista as pv
     import numpy as np
+
+    # =================================================================
+    class TSProblem:
+        """TSProblem class to generate/update/initialize/solve a problem that use Twoscale solver for its resolution"""
+
+        __slots__ = (
+            "A",
+            "B",
+            "cm",
+            "mpc",
+            "nb",
+            "owned_dofs",
+            "pm",
+            "solf",
+            "sj",
+        )
+
+        def generate(
+            self,
+            sj_: core.scaleJump,
+            fine_space: FunctionSpace,
+            coarse_space: FunctionSpace,
+            a: ufl.Form,
+            b: ufl.Form,
+            mpc_: typing.Optional[MultiPointConstraint] = None,
+            bcf: list[DirichletBC] = [],
+            bcc: list[DirichletBC] = [],
+            with_bc: bool = False,
+        ):
+            """
+            Generate TS problem by creating :
+                    * fine scale system
+                    * coarse manager to update coarse enriched system from current fine scale approximation
+                    * patch manager to update patch solution from current fine scale approximation
+
+            :param sj_: The scale jump describing the two scale
+            :param fine_space: The space describing fine scale discretization related to fine scale linear problem
+            :param coarse_space: The space describing coarse scale discretization related to coarse scale linear problem
+            :param a: bilinear form of the fine scale system
+            :type a: ufl expression
+            :param b: linear form of the fine scale system
+            :type b: ufl expression
+            :param mpc_: The multi point constraint, if any, used to create fine_space and created from a call to core.generateMPC with sj.
+            :type mpc_: `MultiPointConstraint <https://jsdokken.com/dolfinx_mpc/docs/api.html#dolfinx_mpc.MultiPointConstraint>`_ or None
+            :param bcf: Dirichlet boundary condition to apply to the fine scale system
+            :type bcf: list of DirichletBC object
+            :param bcc: Dirichlet boundary condition to apply to the coarse scale system
+            :type bcc: list of DirichletBC object
+            :param with_bc: fine boundary condition used in patches problem (True) or not (False)
+            :type with_bc: bool
+
+            """
+            # check coherance with mpc
+            do_mpc = sj_.needs_mpc
+            if do_mpc and mpc_ is None:
+                raise RuntimeError(
+                    "scale jump provided expect mpc creation and you provide no mpc !"
+                )
+
+            # save scaljump in class
+            self.sj = sj_
+            # save mpc in class
+            self.mpc = mpc_
+
+            # generate form for assembly
+            # TODO compiler_option and jit not provided for now
+            forma = forms.form(a, dtype=PETSc.ScalarType)
+            formb = forms.form(b, dtype=PETSc.ScalarType)
+
+            if do_mpc:
+                # generate mpc matrix
+                pattern = dolfinx_mpc.create_sparsity_pattern(forma, self.mpc)
+                pattern.finalize()
+                self.A = dolfinx_cpp.la.petsc.create_matrix(
+                    self.mpc.function_space.mesh.comm, pattern
+                )
+                # generate rhs
+                self.B = la.petsc.create_vector(
+                    [
+                        (
+                            self.mpc.function_space.dofmap.index_map,
+                            self.mpc.function_space.dofmap.index_map_bs,
+                        )
+                    ]
+                )
+                # Assemble matrix
+                self.A.zeroEntries()
+                dolfinx_mpc.assemble_matrix(forma, self.mpc, A=self.A)
+                self.A.assemble()
+                # Assemble rhs
+                with self.B.localForm() as b_loc:
+                    b_loc.set(0)
+                dolfinx_mpc.assemble_vector(formb, self.mpc, b=self.B)
+                self.B.ghostUpdate(
+                    addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE
+                )
+                # solution field at fine scale
+                self.solf = Function(self.mpc.function_space, name="sol_fine_ts")
+            else:
+                # generate matrix
+                self.A = petsc.create_matrix(forma)
+                # generate rhs
+                self.B = petsc.create_vector(formb.function_spaces)
+                # Assemble matrix
+                self.A.zeroEntries()
+                petsc.assemble_matrix(self.A, forma)
+                self.A.assemble()
+                # Assemble rhs
+                with self.B.localForm() as b_loc:
+                    b_loc.set(0)
+                petsc.assemble_vector(self.B, formb)
+                self.B.ghostUpdate(
+                    addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE
+                )
+                # solution field at fine scale
+                self.solf = Function(fine_space, name="sol_fine_ts")
+
+            # B norm for relative residual
+            self.nb = self.B.norm()
+
+            # generate coarseManager to deal with enriched problem at coarse scale
+            self.cm = core.generateCoarseManager(
+                self.sj, fine_space, coarse_space, self.mpc, bcc
+            )
+
+            # generate standard part of the coarse enriched problem from fine linear assembled system
+            self.cm.setStdCoarse(self.A, self.B)
+
+            # generate patchManager to deal with patches problem at fine scale
+            self.pm = core.generatePatchManager(self.sj, fine_space)
+
+            # identify local row set by Dirichlet bc
+            owned_dofs = []
+            for bc in bcf:
+                dofs, pos = bc.dof_indices()
+                owned_dofs.extend(dofs[:pos])
+            self.owned_dofs = np.unique(np.asarray(owned_dofs, dtype=np.int32))
+
+            # generate patches problem from fine linear assembled system without Dirichlet BC eliminated
+            if not with_bc:
+                self.pm.generateProblems(self.A, self.B)
+            # generate patches problem from fine linear assembled system with Dirichlet BC eliminated
+            else:
+                # temporarily copy system
+                AD = self.A.copy()
+                BD = self.B.copy()
+
+                # Apply Dirichlet BC to the system
+                X = BD.duplicate(0.0)
+                for bc in bcf:
+                    bc.set(X.array_w)
+                bs = fine_space.dofmap.index_map_bs
+                components = self.owned_dofs % bs
+                local = self.owned_dofs / bs
+                rows = np.unique(
+                    np.asarray(
+                        (fine_space.dofmap.index_map.local_to_global(local)) * bs
+                        + components,
+                        dtype=PETSc.IntType,
+                    )
+                )
+                X.ghostUpdate(
+                    addv=PETSc.InsertMode.INSERT_VALUES, mode=PETSc.ScatterMode.FORWARD
+                )
+                if do_mpc:
+                    # considering that mpc are only related to hanging nodes elimination and that no Dirchlet BC are
+                    # applied to master nodes, we can use same petsc function as the non mpc case. This test is kept
+                    # to remember that this is related to assertions that are not checked.
+                    AD.zeroRowsColumns(rows, diag=1.0, x=X, b=BD)
+                    # possible hint for alternate implementation
+                    # dolfinx_mpc.apply_lifting(self.B, [forma], [bcf], self.mpc)
+                    # self.B.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+                    # petsc.set_bc(self.B, bcf)
+                else:
+                    # eliminate bc row/column of A using Petsc equivalent function of Fenicsx internal treatement at kernel level
+                    # also do the equivalent of apply_lifting
+                    AD.zeroRowsColumns(rows, diag=1.0, x=X, b=BD)
+
+                # generate patch problems
+                self.pm.generateProblems(AD, BD)
+
+                # cleaning
+                AD.destroy()
+                BD.destroy()
+                X.destroy()
+
+        def initApproxWithCoarseSolve(
+            self,
+            a_c,
+            b_c,
+            bcc: list[DirichletBC] = [],
+            petsc_options: dict | None = None,
+        ):
+            """
+            Create coarse non enriched system and  solve it. Then set a first approximate solution at fine scale based on this solution
+
+            :param a_c: bilinear form of the coarse non enriched scale system
+            :type a_c: ufl expression
+            :param b_c: linear form of the coarse non enriched scale system
+            :type b: ufl expression
+            :param bcc: Dirichlet boundary condition to apply to the coarse non enriched scale system
+            :type bcc: list of DirichletBC object
+            :param bcc: Dirichlet boundary condition to apply to the coarse non enriched scale system
+            :param petsc_options: Options used for the PC (pre-conditioner) used in the underlying PETSc KSP solver instance that use PC_ONLY .
+            :return: The solution of the coarse non enriched solution
+            """
+            # set coarse non enriched problem
+            problemc = petsc.LinearProblem(
+                a_c,
+                b_c,
+                bcs=bcc,
+                petsc_options=petsc_options,
+                petsc_options_prefix="c",
+            )
+            # solve system
+            dispc = problemc.solve()
+
+            # initialize solf using coarse non enriched field solution
+            self.cm.projectStdCoarse(dispc, self.solf)
+
+            # return coarse non enriched solution
+            return dispc
+
+        def solve(
+            self,
+            efunc: core.enrichedFunction,
+            itmx=10,
+            eps=1.0e-3,
+        ):
+            """
+            Solve problem by looping on scales
+
+            :param efunc: The enriched function functor that transform patch solution into a enriched
+             function (i.g. shifting field to force enriched dof to be null)
+            :param itmx: The maximum number of iteration to compute
+            :type itmx: int
+            :param eps: The target precision for  relative residual value to be considered as null
+            :type eps: floating point value
+            """
+
+            # obtaine PETSc solf
+            xf = self.solf.x.petsc_vec
+            # compute initial relative residual : |res|/|b|
+            R = self.B.duplicate()
+            r_array = R.getArray()
+            self.A.mult(xf, R)
+            R.aypx(-1.0, self.B)
+            R.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+            r_array[self.owned_dofs] = 0.0
+            ra = R.norm()
+            hrb = [ra / self.nb]
+            # compute initial relative residual : |res|/|res0|
+            nr = ra
+            hrr = [1.0]
+            # use max
+            nm = max(self.nb, nr)
+            epsr = nm * eps
+
+            # enter the loop
+            i = 0
+            while i < itmx and ra > epsr:
+                self.pm.solveProblems(self.solf)
+                self.cm.resetCoarseToStd()
+                self.cm.updateEnrichedOperator(self.pm, efunc)
+                self.cm.updateEnrichCoarse(self.A, self.B)
+                self.cm.solve(self.solf)
+                self.A.mult(xf, R)
+                R.aypx(-1.0, self.B)
+                R.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+                r_array[self.owned_dofs] = 0.0
+                ra = R.norm()
+                hrb.append(ra / self.nb)
+                hrr.append(ra / nr)
+                i = i + 1
+
+            if not (self.mpc is None):
+                self.solf.x.scatter_forward()
+                self.mpc.backsubstitution(self.solf)
+
+            return self.solf, ra, nm, i, hrb, hrr
 
     # =================================================================
     def residual(A: PETSc.Mat, b: PETSc.Vec, x: PETSc.Vec, nb: petsc_typing.Scalar):
@@ -112,7 +398,7 @@ if _ts_dolfinx_exist:
         do_mpc = sj.needs_mpc
         if do_mpc and mpc is None:
             raise RuntimeError(
-                "scale jump provided expect MPC creation and you provide no mpc !"
+                "scale jump provided expect mpc creation and you provide no mpc !"
             )
 
         # solution field at fine scale
@@ -257,7 +543,7 @@ if _ts_dolfinx_exist:
         do_mpc = sj.needs_mpc
         if do_mpc and mpc is None:
             raise RuntimeError(
-                "scale jump provided expect MPC creation and you provide no mpc !"
+                "scale jump provided expect mpc creation and you provide no mpc !"
             )
 
         # solution field at fine scale
@@ -410,7 +696,7 @@ if _ts_dolfinx_exist:
         do_mpc = sj.needs_mpc
         if do_mpc and mpc is None:
             raise RuntimeError(
-                "scale jump provided expect MPC creation and you provide no mpc !"
+                "scale jump provided expect mpc creation and you provide no mpc !"
             )
 
         # solution field at fine scale
@@ -692,7 +978,7 @@ if _ts_dolfinx_exist:
         do_mpc = sj.needs_mpc
         if do_mpc and mpc is None:
             raise RuntimeError(
-                "scale jump provided expect MPC creation and you provide no mpc !"
+                "scale jump provided expect mpc creation and you provide no mpc !"
             )
 
         # solution field at fine scale
