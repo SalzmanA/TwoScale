@@ -41,23 +41,29 @@ if _ts_dolfinx_exist:
     class TSProblem:
         """TSProblem class to generate/update/initialize/solve a problem that use Twoscale solver for its resolution"""
 
+        __monitor_mem = False  # no memory monitoring by default
+        __monitor_elapse = False  # no elapse time monitoring by default
+
         __slots__ = (
             "A",
             "B",
             "cm",
+            "info_mem",
             "mpc",
             "nb",
             "owned_dofs",
             "pm",
+            "process_mem",
             "solf",
             "sj",
+            "timers",
         )
 
         def __del__(self):
             """
             Delete TSProblem instance
             """
-            # clean solf (reference can stay active) 
+            # clean solf (reference can stay active)
             self.solf = None
             # delete remaining object
             self.clear()
@@ -66,6 +72,41 @@ if _ts_dolfinx_exist:
             """
             Clean TSProblem instance
             """
+            # output stat
+            if self.__monitor_mem:
+                info_end = self.process_mem.memory_full_info()
+                print(f"{'=' * 44}")
+                print(f"TSProblem statistic{' ' * 23}==")
+                print(f" * Memory allocated so far:{' ' * 15}==")
+                print(
+                    f"   - vms {(info_end.vms - self.info_mem.vms) / 1024**3:8.2f} GB{' ' * 22}=="
+                )
+                print(
+                    f"   - rss {(info_end.rss - self.info_mem.rss) / 1024**3:8.2f} GB{' ' * 22}=="
+                )
+                print(
+                    f"   - uss {(info_end.uss - self.info_mem.uss) / 1024**3:8.2f} GB{' ' * 22}=="
+                )
+                print(
+                    f"   - pss {(info_end.pss - self.info_mem.pss) / 1024**3:8.2f} GB{' ' * 22}=="
+                )
+                if not self.__monitor_elapse:
+                    print(f"{'=' * 44}", flush=True)
+                else:
+                    print(f"{' ' * 42}==")
+            if self.__monitor_elapse:
+                self.timers["Life"].stop()
+                if not self.__monitor_mem:
+                    print(f"{'=' * 44}")
+                    print(f"TSProblem statistic{' ' * 23}==")
+                print(f" * Elapsed time:{' ' * 26}==")
+                ref = 100.0 / self.timers["Life"].elapsed().total_seconds()
+                for name, timer in self.timers.items():
+                    print(
+                        f"{name:23.23}:{timer.elapsed().total_seconds():8.2f} ({timer.elapsed().total_seconds() * ref:5.1f}%) =="
+                    )
+                print(f"{'=' * 44}", flush=True)
+
             # explicit removal of pm,cm before petsc destroy
             for s in ("cm", "pm"):
                 o = getattr(self, s, None)
@@ -114,6 +155,61 @@ if _ts_dolfinx_exist:
             :type with_bc: bool
 
             """
+            if self.__monitor_mem:
+                import os
+                import gc
+
+                try:
+                    import psutil
+                except Exception:
+                    self.__monitor_mem = False
+                    print("psutil is required to monitor memory")
+                    print("Add this module")
+                    print("monitoring memory is deactivated")
+                    pass
+
+                if self.__monitor_mem:
+                    print(f"Garbage collector forced to collect: {gc.collect()} ")
+                    # Linux/glibc only
+                    try:
+                        import ctypes
+
+                        print("libc forced to release memory")
+                        ctypes.CDLL("libc.so.6").malloc_trim(0)
+                    except Exception:
+                        pass
+
+                    self.process_mem = psutil.Process(os.getpid())
+                    self.info_mem = self.process_mem.memory_full_info()
+
+            if self.__monitor_elapse:
+                from dolfinx import common
+
+                self.timers = {
+                    "Life": common.Timer("t1"),
+                    "Assembly": common.Timer("t2"),
+                    "coarseManager crea": common.Timer("t3"),
+                    "coarse crea": common.Timer("t4"),
+                    "patchManager crea": common.Timer("t5"),
+                    "classify": common.Timer("t6"),
+                    "patches crea": common.Timer("t7"),
+                    "fine BC elim": common.Timer("t8"),
+                    "initApproxWithCoarseSolve": common.Timer("t9"),
+                    "residual+norm": common.Timer("t10"),
+                    "residual+norm+acc": common.Timer("t11"),
+                    "patches solve": common.Timer("t12"),
+                    "reset coarse std": common.Timer("t13"),
+                    "update operator": common.Timer("t14"),
+                    "reset coarse enr": common.Timer("t15"),
+                    "coarse solve": common.Timer("t15"),
+                    "coarse std": common.Timer("t16"),
+                }
+                # Stop timers initially (they start at construction)
+                for timer in self.timers.values():
+                    timer.stop()
+                # start instance life elpase time
+                self.timers["Life"].start()
+
             # check coherance with mpc
             do_mpc = sj_.needs_mpc
             if do_mpc and mpc_ is None:
@@ -131,6 +227,8 @@ if _ts_dolfinx_exist:
             forma = forms.form(a, dtype=PETSc.ScalarType)
             formb = forms.form(b, dtype=PETSc.ScalarType)
 
+            if self.__monitor_elapse:
+                self.timers["Assembly"].start()
             if do_mpc:
                 # generate mpc matrix
                 pattern = dolfinx_mpc.create_sparsity_pattern(forma, self.mpc)
@@ -179,19 +277,36 @@ if _ts_dolfinx_exist:
                 # solution field at fine scale
                 self.solf = Function(fine_space, name="sol_fine_ts")
 
+            if self.__monitor_elapse:
+                self.timers["Assembly"].stop()
+
             # B norm for relative residual
             self.nb = self.B.norm()
+
+            if self.__monitor_elapse:
+                self.timers["coarseManager crea"].start()
 
             # generate coarseManager to deal with enriched problem at coarse scale
             self.cm = core.generateCoarseManager(
                 self.sj, fine_space, coarse_space, self.mpc, bcc
             )
 
+            if self.__monitor_elapse:
+                self.timers["coarseManager crea"].stop()
+                self.timers["coarse std"].start()
+
             # generate standard part of the coarse enriched problem from fine linear assembled system
             self.cm.setStdCoarse(self.A, self.B)
 
+            if self.__monitor_elapse:
+                self.timers["coarse std"].stop()
+                self.timers["patchManager crea"].start()
+
             # generate patchManager to deal with patches problem at fine scale
             self.pm = core.generatePatchManager(self.sj, fine_space)
+
+            if self.__monitor_elapse:
+                self.timers["patchManager crea"].stop()
 
             # identify local row set by Dirichlet bc
             owned_dofs = []
@@ -202,9 +317,16 @@ if _ts_dolfinx_exist:
 
             # generate patches problem from fine linear assembled system without Dirichlet BC eliminated
             if not with_bc:
+                if self.__monitor_elapse:
+                    self.timers["patches crea"].start()
                 self.pm.generateProblems(self.A, self.B)
+                if self.__monitor_elapse:
+                    self.timers["patches crea"].stop()
             # generate patches problem from fine linear assembled system with Dirichlet BC eliminated
             else:
+                if self.__monitor_elapse:
+                    self.timers["fine BC elim"].start()
+
                 # temporarily copy system
                 AD = self.A.copy()
                 BD = self.B.copy()
@@ -240,8 +362,15 @@ if _ts_dolfinx_exist:
                     # also do the equivalent of apply_lifting
                     AD.zeroRowsColumns(rows, diag=1.0, x=X, b=BD)
 
+                if self.__monitor_elapse:
+                    self.timers["fine BC elim"].stop()
+                    self.timers["patches crea"].start()
+
                 # generate patch problems
                 self.pm.generateProblems(AD, BD)
+
+                if self.__monitor_elapse:
+                    self.timers["patches crea"].stop()
 
                 # cleaning
                 AD.destroy()
@@ -277,6 +406,8 @@ if _ts_dolfinx_exist:
             :param petsc_options: Options used for the PC (pre-conditioner) used in the underlying PETSc KSP solver instance that use PC_ONLY .
             :return: The solution of the coarse non enriched solution
             """
+            if self.__monitor_elapse:
+                self.timers["initApproxWithCoarseSolve"].start()
             # set coarse non enriched problem
             problemc = petsc.LinearProblem(
                 a_c,
@@ -290,6 +421,9 @@ if _ts_dolfinx_exist:
 
             # initialize solf using coarse non enriched field solution
             self.cm.projectStdCoarse(dispc, self.solf)
+
+            if self.__monitor_elapse:
+                self.timers["initApproxWithCoarseSolve"].stop()
 
             # return coarse non enriched solution
             return dispc
@@ -313,7 +447,10 @@ if _ts_dolfinx_exist:
 
             # obtaine PETSc solf
             xf = self.solf.x.petsc_vec
+
             # compute initial relative residual : |res|/|b|
+            if self.__monitor_elapse:
+                self.timers["residual+norm"].resume()
             R = self.B.duplicate()
             r_array = R.getArray()
             self.A.mult(xf, R)
@@ -321,6 +458,8 @@ if _ts_dolfinx_exist:
             R.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
             r_array[self.owned_dofs] = 0.0
             ra = R.norm()
+            if self.__monitor_elapse:
+                self.timers["residual+norm"].stop()
             hrb = [ra / self.nb]
             # compute initial relative residual : |res|/|res0|
             nr = ra
@@ -332,16 +471,35 @@ if _ts_dolfinx_exist:
             # enter the loop
             i = 0
             while i < itmx and ra > epsr:
+                if self.__monitor_elapse:
+                    self.timers["patches solve"].resume()
                 self.pm.solveProblems(self.solf)
+                if self.__monitor_elapse:
+                    self.timers["patches solve"].stop()
+                    self.timers["reset coarse std"].resume()
                 self.cm.resetCoarseToStd()
+                if self.__monitor_elapse:
+                    self.timers["reset coarse std"].stop()
+                    self.timers["update operator"].resume()
                 self.cm.updateEnrichedOperator(self.pm, efunc)
+                if self.__monitor_elapse:
+                    self.timers["update operator"].stop()
+                    self.timers["reset coarse enr"].resume()
                 self.cm.updateEnrichCoarse(self.A, self.B)
+                if self.__monitor_elapse:
+                    self.timers["reset coarse enr"].stop()
+                    self.timers["coarse solve"].resume()
                 self.cm.solve(self.solf)
+                if self.__monitor_elapse:
+                    self.timers["coarse solve"].stop()
+                    self.timers["residual+norm"].resume()
                 self.A.mult(xf, R)
                 R.aypx(-1.0, self.B)
                 R.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
                 r_array[self.owned_dofs] = 0.0
                 ra = R.norm()
+                if self.__monitor_elapse:
+                    self.timers["residual+norm"].stop()
                 hrb.append(ra / self.nb)
                 hrr.append(ra / nr)
                 i = i + 1
@@ -351,6 +509,14 @@ if _ts_dolfinx_exist:
                 self.mpc.backsubstitution(self.solf)
 
             return self.solf, ra, nm, i, hrb, hrr
+
+        @classmethod
+        def monitorMem(cls, enable=True):
+            cls.__monitor_mem = enable
+
+        @classmethod
+        def monitorElapse(cls, enable=True):
+            cls.__monitor_elapse = enable
 
     # =================================================================
     def residual(A: PETSc.Mat, b: PETSc.Vec, x: PETSc.Vec, nb: petsc_typing.Scalar):
